@@ -38,7 +38,7 @@ List<Widget> importantRows(
     if (c.runningElsewhere)
       NoticeRow(
         kind: NoticeKind.decision,
-        title: 'winws.exe запущен из другой папки',
+        title: 'Zapret запущен из другой папки',
         detail:
             '${c.runtime.activeRoot} — остановите его, чтобы запустить zapret из лаунчера.',
       ),

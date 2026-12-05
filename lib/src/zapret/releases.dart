@@ -195,136 +195,107 @@ Directory previousVersionDir(Directory target) =>
 
 /// Распаковывает архив релиза в [target], сохраняя пользовательские файлы
 /// прежней версии и режим IPSet. Прежняя версия остаётся в [previousVersionDir] —
-/// к ней можно вернуться. winws.exe к этому моменту должен быть остановлен.
+/// к ней можно вернуться. [beforeReplace] вызывается после подготовки файлов.
 Future<ZapretInstall> installFromZip(
   File zip,
   Directory target, {
   bool keepPrevious = true,
+  Future<void> Function(ZapretInstall)? beforeReplace,
 }) async {
-  final parent = target.parent;
-  await parent.create(recursive: true);
-  final stamp = DateTime.now().millisecondsSinceEpoch;
-  final staging = Directory(p.join(parent.path, '.zapret-new-$stamp'));
-  final old = Directory(p.join(parent.path, '.zapret-old-$stamp'));
-  await _sweepLeftovers(parent);
-
+  await target.parent.create(recursive: true);
+  final staging = await target.parent.createTemp('.zapret-new-');
+  final extracted = Directory(p.join(staging.path, 'release'));
+  final backup = previousVersionDir(target);
+  final displaced = Directory(p.join(staging.path, 'previous'));
+  final previous = ZapretInstall.open(target.path);
+  final keep = keepPrevious && previous != null;
+  final old = keep ? backup : Directory(p.join(staging.path, 'old'));
+  var cleanup = true;
   try {
-    await _extractZip(zip, staging);
-    final newRoot = _findRoot(staging);
-    if (newRoot == null) {
+    await _extractZip(zip, extracted);
+    final candidate = _findInstall(extracted);
+    if (candidate == null) {
       throw const ReleaseException(
-        'В архиве нет zapret: не найден bin\\winws.exe',
+        'В архиве нужны bin с winws.exe или winws2.exe и стратегия general*.bat',
       );
     }
+    await _transferSettings(target, candidate);
+    await beforeReplace?.call(candidate);
 
-    final previous = target.existsSync()
-        ? ZapretInstall.open(target.path)
-        : null;
-    final ipsetMode = previous?.readIpsetMode();
-
-    if (target.existsSync()) await target.rename(old.path);
+    // Обе копии остаются на диске до успешного переименования.
+    if (keep && backup.existsSync()) await backup.rename(displaced.path);
+    var movedOld = false;
     try {
-      await newRoot.rename(target.path);
+      if (target.existsSync()) {
+        await target.rename(old.path);
+        movedOld = true;
+      }
+      await candidate.root.rename(target.path);
     } on FileSystemException {
-      // Не получилось поставить новую версию — возвращаем прежнюю.
-      if (old.existsSync()) await old.rename(target.path);
+      cleanup = false;
+      if (movedOld) await old.rename(target.path);
+      if (displaced.existsSync()) await displaced.rename(backup.path);
+      cleanup = true;
       rethrow;
     }
-
-    if (old.existsSync()) {
-      for (final rel in ZapretInstall.preservedFiles) {
-        final src = File(p.join(old.path, rel));
-        if (src.existsSync()) {
-          final dst = File(p.join(target.path, rel));
-          await dst.parent.create(recursive: true);
-          await src.copy(dst.path);
-        }
-      }
-    }
-
-    final installed = ZapretInstall.open(target.path);
-    if (installed == null) {
-      throw const ReleaseException('После распаковки zapret не найден');
-    }
-    if (ipsetMode != null) installed.setIpsetMode(ipsetMode);
-    installed.ensureUserLists();
-
-    // Прежняя версия — на случай, если с новой обход перестанет работать.
-    if (keepPrevious && previous != null && old.existsSync()) {
-      final backup = previousVersionDir(target);
-      try {
-        if (backup.existsSync()) await backup.delete(recursive: true);
-        await old.rename(backup.path);
-      } on FileSystemException {
-        // Не вышло сохранить — просто удалим ниже.
-      }
-    }
-    return installed;
+    return ZapretInstall.open(target.path)!;
   } finally {
-    for (final d in [staging, old]) {
+    for (final dir in [if (cleanup) staging, zip.parent]) {
       try {
-        if (d.existsSync()) await d.delete(recursive: true);
+        await dir.delete(recursive: true);
       } on FileSystemException {
-        // Файл мог остаться занят — уберём при следующем обновлении.
+        // Временный файл может быть ещё занят.
       }
-    }
-    try {
-      await zip.parent.delete(recursive: true);
-    } on FileSystemException {
-      // Временная папка — не страшно.
     }
   }
 }
 
-/// Меняет местами текущую и прежнюю версии zapret: откат (и возврат обратно).
-/// Пользовательские файлы и режим IPSet переносятся. winws.exe должен быть остановлен.
-Future<ZapretInstall> swapWithPrevious(Directory target) async {
+/// Меняет местами текущую и прежнюю версии после проверки и остановки ядра.
+Future<ZapretInstall> swapWithPrevious(
+  Directory target, {
+  Future<void> Function(ZapretInstall)? beforeReplace,
+}) async {
   final backup = previousVersionDir(target);
-  if (ZapretInstall.open(backup.path) == null) {
+  final candidate = ZapretInstall.open(backup.path);
+  if (candidate == null) {
     throw const ReleaseException('Прежней версии zapret нет');
   }
-  final current = ZapretInstall.open(target.path);
-  final ipsetMode = current?.readIpsetMode();
+  await _transferSettings(target, candidate);
+  await beforeReplace?.call(candidate);
   final tmp = Directory(
-    '${target.path}.swap-${DateTime.now().millisecondsSinceEpoch}',
+    '${target.path}.swap-${DateTime.now().microsecondsSinceEpoch}',
   );
   await target.rename(tmp.path);
   try {
     await backup.rename(target.path);
+    try {
+      await tmp.rename(backup.path);
+    } on FileSystemException {
+      await target.rename(backup.path);
+      rethrow;
+    }
   } on FileSystemException {
     await tmp.rename(target.path);
     rethrow;
   }
-  await tmp.rename(backup.path);
-  // Списки пользователя — из той версии, где с ними работали последней.
+  return ZapretInstall.open(target.path)!;
+}
+
+Future<void> _transferSettings(
+  Directory source,
+  ZapretInstall destination,
+) async {
   for (final rel in ZapretInstall.preservedFiles) {
-    final src = File(p.join(backup.path, rel));
+    final src = File(p.join(source.path, rel));
     if (src.existsSync()) {
-      final dst = File(p.join(target.path, rel));
+      final dst = File(p.join(destination.root.path, rel));
       await dst.parent.create(recursive: true);
       await src.copy(dst.path);
     }
   }
-  final installed = ZapretInstall.open(target.path)!;
-  if (ipsetMode != null) installed.setIpsetMode(ipsetMode);
-  installed.ensureUserLists();
-  return installed;
-}
-
-/// Остатки прерванных обновлений (.zapret-new-…, .zapret-old-…) — их файлы могли быть заняты.
-Future<void> _sweepLeftovers(Directory parent) async {
-  if (!parent.existsSync()) return;
-  for (final e in parent.listSync()) {
-    final name = p.basename(e.path);
-    if (e is Directory &&
-        (name.startsWith('.zapret-new-') || name.startsWith('.zapret-old-'))) {
-      try {
-        await e.delete(recursive: true);
-      } on FileSystemException {
-        // Всё ещё занято — в следующий раз.
-      }
-    }
-  }
+  destination.ensureUserLists();
+  final mode = ZapretInstall.open(source.path)?.readIpsetMode();
+  if (mode != null) destination.setIpsetMode(mode);
 }
 
 Future<void> _extractZip(File zip, Directory out) async {
@@ -350,14 +321,12 @@ Future<void> _extractZip(File zip, Directory out) async {
   }
 }
 
-/// Папка с bin\winws.exe — в корне архива или на уровень глубже.
-Directory? _findRoot(Directory dir) {
-  if (File(p.join(dir.path, 'bin', 'winws.exe')).existsSync()) return dir;
-  for (final e in dir.listSync()) {
-    if (e is Directory &&
-        File(p.join(e.path, 'bin', 'winws.exe')).existsSync()) {
-      return e;
-    }
+ZapretInstall? _findInstall(Directory dir) {
+  final root = ZapretInstall.open(dir.path);
+  if (root != null || !dir.existsSync()) return root;
+  for (final entry in dir.listSync(followLinks: false).whereType<Directory>()) {
+    final nested = ZapretInstall.open(entry.path);
+    if (nested != null) return nested;
   }
   return null;
 }

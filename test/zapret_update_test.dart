@@ -4,6 +4,7 @@ import 'package:archive/archive_io.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:zapret_launcher/src/controller.dart';
+import 'package:zapret_launcher/src/platform/win32.dart' as win;
 import 'package:zapret_launcher/src/settings.dart';
 import 'package:zapret_launcher/src/ui/ui.dart';
 import 'package:zapret_launcher/src/zapret/bundle.dart';
@@ -23,14 +24,23 @@ class _FakeRunner extends ZapretRunner {
   final String root;
   bool alive = true;
   int starts = 0;
+  int stops = 0;
+  bool rejectNewEngine = false;
+  String? serviceExe;
+  final serviceChanges = <String>[];
 
   @override
   RuntimeStatus status() => RuntimeStatus(
     processes: alive
-        ? [WinwsProcess(1, p.join(root, 'bin', 'winws.exe'))]
+        ? [WinwsProcess(1, ZapretInstall.open(root)!.winws.path)]
         : const [],
-    service: null,
-    serviceStrategy: null,
+    service: serviceExe == null
+        ? null
+        : win.ServiceInfo(
+            state: alive ? win.ServiceState.running : win.ServiceState.stopped,
+            binaryPath: '"${p.join(root, 'bin', serviceExe)}"',
+          ),
+    serviceStrategy: serviceExe == null ? null : 'general',
   );
 
   @override
@@ -41,12 +51,33 @@ class _FakeRunner extends ZapretRunner {
     Strategy strategy,
     GameFilter filter,
   ) async {
+    await install.validateStrategy(strategy);
+    if (rejectNewEngine && install.usesZapret2) {
+      throw const ZapretException('Ошибка запуска нового ядра');
+    }
     starts++;
     alive = true;
   }
 
   @override
-  Future<void> stopAll() async => alive = false;
+  Future<void> installService(
+    ZapretInstall install,
+    Strategy strategy,
+    GameFilter filter, {
+    bool start = true,
+  }) async {
+    await install.validateStrategy(strategy);
+    serviceExe = p.basename(install.winws.path);
+    serviceChanges.add('$serviceExe/$start');
+    alive = start;
+  }
+
+  @override
+  Future<void> stopAll() async {
+    stops++;
+    alive = false;
+  }
+
   @override
   Future<void> killProcesses() async {}
   @override
@@ -102,9 +133,24 @@ void main() {
   late File zip;
 
   void fakeZapret(String dir, String version) {
-    File(p.join(dir, 'bin', 'winws.exe')).createSync(recursive: true);
-    File(p.join(dir, 'general.bat'))
-        .writeAsStringSync('"%BIN%winws.exe" --wf-tcp=80');
+    final v2 = version == '2.0.0';
+    final exe = v2 ? 'winws2.exe' : 'winws.exe';
+    File(p.join(dir, 'bin', exe)).createSync(recursive: true);
+    File(p.join(dir, 'general.bat')).writeAsStringSync(
+      v2
+          ? 'start "zapret" /min "%BIN%winws2.exe" --wf-tcp-out=443 %YoutubeWSOptions% ^\r\n\r\n'
+                '--lua-init=@"%LUA%blobs.lua" ^\r\n%YoutubeWSProfile% ^\r\n--name="Domain TLS"'
+          : '"%BIN%winws.exe" --wf-tcp=80',
+    );
+    if (v2) {
+      for (final script in [
+        'blobs.lua',
+        'wssize-compensate.lua',
+        'wssize-retry.lua',
+      ]) {
+        File(p.join(dir, 'lua', script)).createSync(recursive: true);
+      }
+    }
     File(p.join(dir, 'service.bat'))
         .writeAsStringSync('set "LOCAL_VERSION=$version"\r\n');
     File(p.join(dir, 'lists', 'list-general-user.txt'))
@@ -128,6 +174,7 @@ void main() {
   Future<AppController> make(
     WidgetTester tester, {
     required bool brokenAfter,
+    _FakeRunner? runner,
   }) async {
     late AppController c;
     final store = SettingsStore(path: p.join(tmp.path, 's.json'))
@@ -141,7 +188,7 @@ void main() {
     c = AppController(
       toasts: ToastController(),
       store: store,
-      runner: _FakeRunner(root),
+      runner: runner ?? _FakeRunner(root),
       releases: _FakeReleases('2.0.0', zip),
       isElevated: () => true,
       guardFactory: quietGuard,
@@ -174,6 +221,96 @@ void main() {
     c.dispose();
     c.toasts.dispose();
   });
+
+  testWidgets(
+    'ошибка запуска 2.0 возвращает прежние файлы и работающий процесс',
+    (tester) async {
+      final runner = _FakeRunner(root)..rejectNewEngine = true;
+      final c = await make(tester, brokenAfter: false, runner: runner);
+      await tester.runAsync(() => c.checkUpdates(silent: true));
+      expect(c.running, isTrue);
+      expect(runner.starts, 1);
+      expect(ZapretInstall.open(root)!.version, '1.0.0');
+      expect(c.install!.version, '1.0.0');
+      expect(c.settings.skippedZapretVersion, '2.0.0');
+      c.dispose();
+      c.toasts.dispose();
+    },
+  );
+
+  for (final started in [true, false]) {
+    testWidgets(
+      'служба при обновлении и откате сохраняет состояние start=$started',
+      (tester) async {
+        final runner = _FakeRunner(root)
+          ..alive = started
+          ..serviceExe = 'winws.exe';
+        final c = await make(tester, brokenAfter: false, runner: runner);
+        await tester.runAsync(() => c.installLatest());
+        expect(c.install!.version, '2.0.0');
+        await tester.runAsync(() => c.rollbackZapret());
+        expect(c.install!.version, '1.0.0');
+        expect(runner.serviceChanges, [
+          'winws2.exe/$started',
+          'winws.exe/$started',
+        ]);
+        expect(runner.alive, started);
+        c.dispose();
+        c.toasts.dispose();
+      },
+    );
+  }
+
+  testWidgets('неполный Lua-пакет отклоняется до остановки 1.x', (
+    tester,
+  ) async {
+    final src = Directory(p.join(tmp.path, 'release', 'zapret-2.0.0'));
+    File(p.join(src.path, 'lua', 'blobs.lua')).deleteSync();
+    await tester.runAsync(() async {
+      final enc = ZipFileEncoder()..create(zip.path);
+      await enc.addDirectory(src);
+      await enc.close();
+    });
+    final runner = _FakeRunner(root);
+    final c = await make(tester, brokenAfter: false, runner: runner);
+    await tester.runAsync(() => c.checkUpdates(silent: true));
+    expect(runner.stops, 0);
+    expect(c.running, isTrue);
+    expect(ZapretInstall.open(root)!.version, '1.0.0');
+    expect(c.previousZapretVersion, isNull);
+    c.dispose();
+    c.toasts.dispose();
+  });
+
+  test(
+    'режимы YouTube WS разворачиваются в аргументы, выбор переживает откат',
+    () async {
+      final installed = await installFromZip(
+        await zip.copy(p.join(tmp.createTempSync('dl-').path, 'z.zip')),
+        Directory(root),
+      );
+      final strategy = installed.strategyById('general')!;
+      expect(installed.readYoutubeWsMode(), YoutubeWsMode.disorder);
+      for (final mode in YoutubeWsMode.values) {
+        installed.writeYoutubeWsMode(mode);
+        final args = await installed.argsFor(strategy, const GameFilter());
+        expect(args.last, '--name=Domain TLS');
+        expect(args, contains(r'--lua-init=@..\lua\blobs.lua'));
+        expect(args.any((s) => s.isEmpty || s.contains('%')), isFalse);
+        expect(
+          args.contains('--name=GooglevideoWS'),
+          mode != YoutubeWsMode.disabled,
+        );
+        expect(
+          args.contains('--blob=gz:0x00000000'),
+          mode == YoutubeWsMode.fake,
+        );
+      }
+      await swapWithPrevious(Directory(root));
+      final again = await swapWithPrevious(Directory(root));
+      expect(again.readYoutubeWsMode(), YoutubeWsMode.disorder2);
+    },
+  );
 
   testWidgets('новая версия сломала Discord — откат и больше не ставится', (
     tester,

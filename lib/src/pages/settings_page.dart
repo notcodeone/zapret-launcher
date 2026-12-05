@@ -667,7 +667,7 @@ class SettingsSectionPage extends StatelessWidget {
           ),
           NcSettingRow(
             title: 'Следить за zapret',
-            description: 'Закрылся winws.exe — лаунчер запустит его снова.',
+            description: 'Закрылся zapret — лаунчер запустит его снова.',
             trailing: NcSwitch(
               value: c.settings.watchdog,
               label: 'Следить за zapret',

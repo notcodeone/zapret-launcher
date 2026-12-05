@@ -85,7 +85,9 @@ class HomePage extends StatelessWidget {
                 ),
                 _NavRow(
                   icon: LucideIcons.gamepad2,
-                  title: 'Игровой фильтр и IPSet',
+                  title: c.install?.usesZapret2 == true
+                      ? 'Параметры обхода'
+                      : 'Игровой фильтр и IPSet',
                   description: bypassOptionsLine(c),
                   page: const BypassOptionsPage(),
                 ),

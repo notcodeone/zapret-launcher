@@ -23,6 +23,11 @@ jobs:
           cache: true
       - run: flutter pub get
       - run: flutter analyze
+      - name: Архив zapret для проверки стратегий и сборки
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tool/fetch_zapret.ps1
       - run: flutter test
       - name: Версия из pubspec.yaml
         shell: pwsh

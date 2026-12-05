@@ -193,6 +193,8 @@ class AppController extends ChangeNotifier {
   ReleaseInfo? get latest => _latest;
   bool get checkingUpdates => _checkingUpdates;
   GameFilter get gameFilter => _gameFilter;
+  YoutubeWsMode _youtubeWsMode = YoutubeWsMode.disorder;
+  YoutubeWsMode get youtubeWsMode => _youtubeWsMode;
   IpsetMode get ipsetMode => _ipsetMode;
 
   bool get running => _runtime.running;
@@ -260,6 +262,10 @@ class AppController extends ChangeNotifier {
   Strategy? get strategy {
     final inst = _install;
     if (inst == null || inst.strategies.isEmpty) return null;
+    return _strategyFor(inst);
+  }
+
+  Strategy _strategyFor(ZapretInstall inst) {
     return inst.strategyById(_settings.strategy) ??
         inst.strategyById(_runtime.serviceStrategy) ??
         inst.strategyById('general') ??
@@ -391,6 +397,7 @@ class AppController extends ChangeNotifier {
     final inst = _install;
     if (inst == null) return;
     _gameFilter = inst.readGameFilter();
+    if (inst.usesZapret2) _youtubeWsMode = inst.readYoutubeWsMode();
     _ipsetMode = inst.readIpsetMode();
   }
 
@@ -416,24 +423,24 @@ class AppController extends ChangeNotifier {
     );
     if (_watchdogRestarts.length >= 3) {
       _journal(
-        'winws.exe закрылся 3 раза за 5 минут — сторож перестал его запускать',
+        'Zapret закрылся 3 раза за 5 минут — сторож перестал его запускать',
       );
       _wantRunning = false;
       _error = const AppError(
-        'winws.exe закрывается снова и снова',
+        'Zapret закрывается снова и снова',
         'Лаунчер перезапустил его 3 раза за 5 минут и перестал. Возможно, его закрывает '
             'антивирус — загляните в диагностику.',
       );
       onBackgroundNotice?.call(
         'Zapret не работает',
-        'winws.exe закрывается снова и снова — откройте лаунчер.',
+        'Zapret закрывается снова и снова — откройте лаунчер.',
       );
       notifyListeners();
       return;
     }
     _watchdogRestarts.add(now);
     final ok = await _task(
-      const HeaderStatus('watchdog', 'winws.exe закрылся — запускаю снова…'),
+      const HeaderStatus('watchdog', 'Zapret закрылся — запускаю снова…'),
       () async {
         if (_runner.status().serviceInstalled) {
           await _runner.startService();
@@ -445,13 +452,13 @@ class AppController extends ChangeNotifier {
     if (ok) {
       toasts.show(
         const ToastData(
-          'winws.exe закрылся — запустил снова',
+          'Zapret закрылся — запустил снова',
           icon: LucideIcons.rotateCw,
         ),
       );
       onBackgroundNotice?.call(
         'Zapret перезапущен',
-        'winws.exe закрылся сам — лаунчер запустил его снова.',
+        'Zapret закрылся сам — лаунчер запустил его снова.',
       );
     }
   }
@@ -1447,6 +1454,33 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<void> setYoutubeWsMode(YoutubeWsMode mode) async {
+    final inst = _install;
+    if (inst == null || !inst.usesZapret2 || mode == _youtubeWsMode) return;
+    await _task(
+      const HeaderStatus('youtube', 'Сохраняю режим YouTube WS…'),
+      () async {
+        inst.writeYoutubeWsMode(mode);
+        _youtubeWsMode = mode;
+        // Остановленная служба тоже должна получить новые аргументы к следующему входу.
+        final status = _runner.status();
+        if (status.serviceInstalled &&
+            p.equals(status.activeRoot ?? '', inst.root.path)) {
+          await _runner.installService(
+            inst,
+            _strategyFor(inst),
+            _gameFilter,
+            start: status.running,
+          );
+        } else if (status.running &&
+            p.equals(status.activeRoot ?? '', inst.root.path)) {
+          await _runner.stopAll();
+          await _runner.startProcess(inst, _strategyFor(inst), _gameFilter);
+        }
+      },
+    );
+  }
+
   Future<void> setGameFilterMode(GameFilterMode mode) async {
     final inst = _install;
     if (inst == null || mode == _gameFilter.mode) return;
@@ -1857,10 +1891,7 @@ class AppController extends ChangeNotifier {
       ),
       () async {
         final zip = await _bundle.copyZip();
-        await _replaceZapret(
-          _builtinDir,
-          () => installFromZip(zip, Directory(_builtinDir)),
-        );
+        await _installArchive(zip, Directory(_builtinDir), auto: auto);
       },
     );
     if (ok) {
@@ -1913,10 +1944,7 @@ class AppController extends ChangeNotifier {
         _setBusyText(
           HeaderStatus('install', 'Устанавливаю zapret ${release.version}…'),
         );
-        await _replaceZapret(
-          targetPath,
-          () => installFromZip(zip, Directory(targetPath)),
-        );
+        await _installArchive(zip, Directory(targetPath), auto: auto);
         installed = release.version;
       },
     );
@@ -1943,6 +1971,17 @@ class AppController extends ChangeNotifier {
     return ok;
   }
 
+  Future<void> _installArchive(
+    File zip,
+    Directory target, {
+    required bool auto,
+  }) => _replaceZapret(
+    target.path,
+    (prepare) => installFromZip(zip, target, beforeReplace: prepare),
+    undo: () => swapWithPrevious(target),
+    auto: auto,
+  );
+
   /// Прежняя версия zapret, к которой можно вернуться; null — её нет.
   String? get previousZapretVersion {
     final inst = _install;
@@ -1961,7 +2000,11 @@ class AppController extends ChangeNotifier {
     final ok = await _task(
       HeaderStatus('rollback', 'Возвращаю zapret $previous…'),
       () async {
-        await _replaceZapret(inst.root.path, () => swapWithPrevious(inst.root));
+        await _replaceZapret(
+          inst.root.path,
+          (prepare) => swapWithPrevious(inst.root, beforeReplace: prepare),
+          undo: () => swapWithPrevious(inst.root),
+        );
       },
     );
     if (ok) {
@@ -1984,8 +2027,11 @@ class AppController extends ChangeNotifier {
   /// службой или процессом. Zapret, работавший из прежней папки, переезжает в новую.
   Future<void> _replaceZapret(
     String targetPath,
-    Future<ZapretInstall> Function() replace,
-  ) async {
+    Future<ZapretInstall> Function(Future<void> Function(ZapretInstall) prepare)
+    replace, {
+    Future<ZapretInstall> Function()? undo,
+    bool auto = false,
+  }) async {
     final before = _runner.status();
     final active = before.activeRoot;
     final current = _install?.root.path;
@@ -1995,12 +2041,61 @@ class AppController extends ChangeNotifier {
             (current != null && p.equals(active, current)));
     final wasRunning = before.running && affected;
     final hadService = before.serviceInstalled && affected;
+    final original = affected ? ZapretInstall.open(active) : null;
+    final originalStrategy =
+        original?.strategyById(before.serviceStrategy) ??
+        (original == null ? null : _strategyFor(original));
+    final hadTarget = ZapretInstall.open(targetPath) != null;
     final chosen = _settings.strategy;
-    if (affected) {
-      await _runner.stopAll();
-      await _runner.unloadDriver();
+    var stopped = false;
+
+    Future<void> start(ZapretInstall inst, Strategy selected) async {
+      final filter = inst.readGameFilter();
+      if (hadService) {
+        await _runner.installService(inst, selected, filter, start: wasRunning);
+      } else if (wasRunning) {
+        await _runner.startProcess(inst, selected, filter);
+      }
     }
-    final inst = await replace();
+
+    ZapretInstall? installed;
+    try {
+      installed = await replace((candidate) async {
+        await candidate.validateStrategy(_strategyFor(candidate));
+        if (affected) {
+          await _runner.stopAll();
+          stopped = true;
+          await _runner.unloadDriver();
+        }
+      });
+      if (wasRunning || hadService) {
+        final selected = _strategyFor(installed);
+        _setBusyText(HeaderStatus('start', 'Запускаю «${selected.title}»…'));
+        await start(installed, selected);
+      }
+    } catch (error) {
+      if (stopped && original != null && originalStrategy != null) {
+        if (installed != null) {
+          await _runner.stopAll();
+          await _runner.unloadDriver();
+          if (hadTarget && undo != null) await undo();
+        }
+        await start(original, originalStrategy);
+        if (installed != null) {
+          if (auto) {
+            _saveSettings(
+              _settings.copyWith(skippedZapretVersion: installed.version),
+            );
+          }
+          throw ZapretException(
+            'Восстановлен zapret ${original.version ?? ''}'.trimRight(),
+            detail: 'Не удалось запустить новую конфигурацию. $error',
+          );
+        }
+      }
+      rethrow;
+    }
+    final inst = installed;
     _install = inst;
     final isBuiltin = p.equals(inst.root.path, _builtinDir);
     // Своя папка помнится и при встроенном — чтобы вернуться к ней одним нажатием.
@@ -2019,14 +2114,6 @@ class AppController extends ChangeNotifier {
         'Стратегии «${Strategy(id: chosen, file: File(chosen)).title}» нет в zapret ${inst.version}',
         'Включена «${s.title}». Если сайты не открываются — подберите стратегию заново.',
       );
-    }
-    if (s != null && (wasRunning || hadService)) {
-      _setBusyText(HeaderStatus('start', 'Запускаю «${s.title}»…'));
-      if (hadService) {
-        await _runner.installService(inst, s, _gameFilter);
-      } else {
-        await _runner.startProcess(inst, s, _gameFilter);
-      }
     }
   }
 
@@ -2183,7 +2270,7 @@ class AppController extends ChangeNotifier {
     if (inst == null) {
       _error = AppError(
         'В этой папке нет zapret',
-        '$path — нет bin\\winws.exe или файлов general*.bat',
+        '$path — нужны winws.exe или winws2.exe в bin и стратегия general*.bat',
       );
       notifyListeners();
       return;
@@ -2241,7 +2328,10 @@ class AppController extends ChangeNotifier {
       'source',
       running ? 'Перезапускаю zapret из новой папки…' : 'Меняю папку zapret…',
     ),
-    () => _replaceZapret(inst.root.path, () async => inst),
+    () => _replaceZapret(inst.root.path, (prepare) async {
+      await prepare(inst);
+      return inst;
+    }),
   );
 
   void openZapretFolder() {

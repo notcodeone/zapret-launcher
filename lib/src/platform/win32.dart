@@ -626,12 +626,14 @@ class ProcessEntry {
 }
 
 /// Список процессов с заданным именем exe (без учёта регистра).
-List<ProcessEntry> findProcesses(String exeName) {
+List<ProcessEntry> findProcesses(String exeName) =>
+    findProcessesByName([exeName.toLowerCase()]);
+
+List<ProcessEntry> findProcessesByName(List<String> lowerCaseNames) {
   final snapshot = _CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0);
   if (snapshot == _INVALID_HANDLE_VALUE) return const [];
   final entry = calloc<PROCESSENTRY32W>();
   final result = <ProcessEntry>[];
-  final target = exeName.toLowerCase();
   try {
     entry.ref.dwSize = sizeOf<PROCESSENTRY32W>();
     var ok = _Process32FirstW(snapshot, entry);
@@ -643,7 +645,7 @@ List<ProcessEntry> findProcesses(String exeName) {
         chars.add(c);
       }
       final name = String.fromCharCodes(chars);
-      if (name.toLowerCase() == target) {
+      if (lowerCaseNames.contains(name.toLowerCase())) {
         result.add(ProcessEntry(entry.ref.th32ProcessID, name));
       }
       ok = _Process32NextW(snapshot, entry);

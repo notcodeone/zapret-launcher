@@ -155,7 +155,7 @@ begin
             mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then Exit;
   RunHidden(ExpandConstant('{sys}\sc.exe'), 'stop zapret');
   RunHidden(ExpandConstant('{sys}\sc.exe'), 'delete zapret');
-  RunHidden(ExpandConstant('{sys}\taskkill.exe'), '/IM winws.exe /F');
+  RunHidden(ExpandConstant('{sys}\taskkill.exe'), '/IM winws.exe /IM winws2.exe /F');
   RunHidden(ExpandConstant('{sys}\sc.exe'), 'stop WinDivert');
   RunHidden(ExpandConstant('{sys}\sc.exe'), 'delete WinDivert');
   DelTree(ExpandConstant('{commonappdata}\ZapretLauncher'), True, True, True);

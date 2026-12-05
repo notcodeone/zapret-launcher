@@ -255,7 +255,11 @@ List<DiagnosticResult> diagnose(
   // Файлы zapret: их часто удаляет антивирус.
   if (install != null) {
     final missing = [
-      for (final f in ['winws.exe', 'WinDivert.dll', 'WinDivert64.sys'])
+      for (final f in [
+        p.basename(install.winws.path),
+        'WinDivert.dll',
+        'WinDivert64.sys',
+      ])
         if (!File(p.join(install.binDir, f)).existsSync()) f,
     ];
     out.add(
@@ -326,7 +330,7 @@ List<DiagnosticResult> diagnose(
   );
 
   // Драйвер остался после другой программы.
-  final winwsRunning = sys.processRunning('winws.exe');
+  final winwsRunning = ZapretInstall.engineNames.any(sys.processRunning);
   final driverActive =
       sys.serviceRunning('WinDivert') || sys.serviceRunning('WinDivert14');
   if (!winwsRunning && driverActive) {
@@ -335,7 +339,7 @@ List<DiagnosticResult> diagnose(
         'windivert',
         'Драйвер WinDivert',
         CheckLevel.warning,
-        'Драйвер загружен, а winws.exe не запущен — его держит другая программа '
+        'Драйвер загружен, а zapret не запущен — его держит другая программа '
             'или он остался после неё.',
         fix: UnloadDriverFix(),
       ),

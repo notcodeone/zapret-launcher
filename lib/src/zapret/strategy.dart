@@ -21,9 +21,12 @@ class Strategy {
   String get fileName => p.basename(file.path);
 
   /// Аргументы winws.exe, как они записаны в файле (с переменными %BIN% и т.п.).
-  Future<List<String>> readTemplate() async {
+  Future<List<String>> readTemplate({String? executable}) async {
     final bytes = await file.readAsBytes();
-    return parseWinwsArgs(utf8.decode(bytes, allowMalformed: true));
+    return parseWinwsArgs(
+      utf8.decode(bytes, allowMalformed: true),
+      executable: executable,
+    );
   }
 }
 
@@ -54,12 +57,13 @@ String naturalKey(String s) => s.toLowerCase().replaceAllMapped(
 /// Склеивает строки, продолженные «^», находит строку с `winws.exe"`
 /// и разбивает остаток на аргументы с учётом кавычек.
 /// Переменные (%BIN%, %LISTS%, …) остаются как есть — их подставляет [resolveArgs].
-List<String> parseWinwsArgs(String batText) {
+List<String> parseWinwsArgs(String batText, {String? executable}) {
   final lines = const LineSplitter().convert(batText);
   final logical = <String>[];
   final buf = StringBuffer();
   for (final raw in lines) {
     final line = raw.trimRight();
+    if (line.isEmpty) continue;
     if (line.endsWith('^')) {
       buf
         ..write(line.substring(0, line.length - 1))
@@ -72,7 +76,8 @@ List<String> parseWinwsArgs(String batText) {
   }
   if (buf.isNotEmpty) logical.add(buf.toString());
 
-  final marker = RegExp(r'winws\.exe"', caseSensitive: false);
+  final name = executable == null ? r'winws2?\.exe' : RegExp.escape(executable);
+  final marker = RegExp('$name"', caseSensitive: false);
   for (final line in logical) {
     final m = marker.firstMatch(line);
     if (m == null) continue;
@@ -80,7 +85,7 @@ List<String> parseWinwsArgs(String batText) {
     if (tokens.isEmpty) break;
     return tokens;
   }
-  throw const FormatException('В файле нет строки запуска winws.exe');
+  throw FormatException('В файле нет строки запуска ${executable ?? 'zapret'}');
 }
 
 List<String> _tokenize(String s) {

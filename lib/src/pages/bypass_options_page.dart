@@ -15,6 +15,9 @@ String bypassOptionsLine(AppController c) {
         GameFilterMode.udp => 'UDP',
         GameFilterMode.disabled => '',
       }}',
+    if (c.install?.usesZapret2 == true &&
+        c.youtubeWsMode != YoutubeWsMode.disabled)
+      'YouTube WS — ${c.youtubeWsMode.id}',
     if (c.ipsetMode != IpsetMode.none)
       'IPSet — ${c.ipsetMode == IpsetMode.loaded ? 'по списку' : 'все адреса'}',
   ];
@@ -38,16 +41,20 @@ class BypassOptionsPage extends StatelessWidget {
       header: appHeader(
         context,
         c,
-        title: 'Игровой фильтр и IPSet',
+        title: c.install?.usesZapret2 == true
+            ? 'Параметры обхода'
+            : 'Игровой фильтр и IPSet',
         onBack: () => Navigator.of(context).pop(),
       ),
       footer: appFooter(c),
       children: [
         ...importantRows(context, c),
-        const Appear(
+        Appear(
           index: 0,
           child: PageTitle(
-            'Игровой фильтр и IPSet',
+            c.install?.usesZapret2 == true
+                ? 'Параметры обхода'
+                : 'Игровой фильтр и IPSet',
             description:
                 'Включайте, если со стратегией что-то всё равно не работает.',
           ),
@@ -116,6 +123,31 @@ class BypassOptionsPage extends StatelessWidget {
             ],
           ),
         ),
+        if (c.install?.usesZapret2 == true) ...[
+          const SizedBox(height: NcSpace.gapCards),
+          NcSettingsCard(
+            children: [
+              NcSettingRow(
+                title: 'YouTube WS',
+                description: 'Профиль для загрузки видео с YouTube. По умолчанию включён ws-disorder.',
+                below: Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: NcSegmented<YoutubeWsMode>(
+                    value: c.youtubeWsMode,
+                    onChanged: enabled ? c.setYoutubeWsMode : null,
+                    segments: [
+                      for (final mode in YoutubeWsMode.values)
+                        NcSegment(
+                          mode,
+                          mode == YoutubeWsMode.disabled ? 'Выкл' : mode.id,
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
         if (!c.elevated) ...[
           const SizedBox(height: 12),
           const Appear(

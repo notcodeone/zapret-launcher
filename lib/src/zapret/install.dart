@@ -105,9 +105,52 @@ class GameFilter {
 /// none — список-заглушка, loaded — список адресов, any — пустой файл (весь трафик).
 enum IpsetMode { none, loaded, any }
 
+/// Имена и режим по умолчанию совпадают с utils/youtube_ws.enabled у Flowseal.
+enum YoutubeWsMode {
+  disabled('disabled'),
+  fake('ws-fake'),
+  disorder('ws-disorder'),
+  disorder2('ws-disorder2');
+
+  const YoutubeWsMode(this.id);
+  final String id;
+
+  List<String> get options => this == disabled
+      ? const []
+      : [
+          '--wf-tcp-empty=1',
+          '--ipcache-hostname=1',
+          r'--lua-init=@..\lua\wssize-compensate.lua',
+          r'--lua-init=@..\lua\wssize-retry.lua',
+          if (this == fake) '--blob=gz:0x00000000',
+        ];
+
+  List<String> get profile => this == disabled
+      ? const []
+      : [
+          '--name=GooglevideoWS',
+          '--filter-tcp=443',
+          '--hostlist-domains=googlevideo.com',
+          '--payload=all',
+          '--in-range=-s1',
+          '--lua-desync=wssize_first_retry',
+          '--lua-desync=wssize_compensate',
+          '--in-range=x',
+          '--lua-desync=wssize:wsize=1:scale=1',
+          '--payload=tls_client_hello',
+          if (this == fake) '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5',
+          switch (this) {
+            fake => '--lua-desync=multidisorder:pos=1,midsld:ip_id=zero',
+            disorder2 => '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero',
+            _ => '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero',
+          },
+          '--new',
+        ];
+}
+
 /// Установленная копия zapret-discord-youtube.
 class ZapretInstall {
-  ZapretInstall._(this.root, this.version, this.strategies);
+  ZapretInstall._(this.root, this.version, this.strategies, this.winws);
 
   final Directory root;
 
@@ -120,22 +163,43 @@ class ZapretInstall {
   String get binDir => p.join(root.path, 'bin');
   String get listsDir => p.join(root.path, 'lists');
   String get utilsDir => p.join(root.path, 'utils');
-  File get winws => File(p.join(binDir, 'winws.exe'));
+  static const engineNames = ['winws2.exe', 'winws.exe'];
+  final File winws;
+  bool get usesZapret2 => p.basename(winws.path) == 'winws2.exe';
+  File get _youtubeWsFile => File(p.join(utilsDir, 'youtube_ws.enabled'));
+
+  YoutubeWsMode readYoutubeWsMode() {
+    if (!_youtubeWsFile.existsSync()) return YoutubeWsMode.disorder;
+    final id =
+        RegExp(r'^mode=([a-z0-9-]+)$', caseSensitive: false, multiLine: true)
+            .firstMatch(_youtubeWsFile.readAsStringSync().trim())
+            ?.group(1)
+            ?.toLowerCase();
+    return YoutubeWsMode.values.firstWhere(
+      (mode) => mode.id == id,
+      orElse: () => YoutubeWsMode.disabled,
+    );
+  }
+
+  void writeYoutubeWsMode(YoutubeWsMode mode) {
+    _youtubeWsFile.parent.createSync(recursive: true);
+    _youtubeWsFile.writeAsStringSync('mode=${mode.id}\r\n');
+  }
 
   File get _gameFilterFile => File(p.join(utilsDir, 'game_filter.enabled'));
   File get _ipsetFile => File(p.join(listsDir, 'ipset-all.txt'));
   File get _ipsetBackup => File(p.join(listsDir, 'ipset-all.txt.backup'));
 
-  /// Похожа ли папка на zapret: есть bin/winws.exe и хотя бы одна стратегия.
-  static bool looksLikeZapret(Directory dir) =>
-      File(p.join(dir.path, 'bin', 'winws.exe')).existsSync() &&
-      findStrategies(dir).isNotEmpty;
-
-  /// Открывает установку или возвращает null, если папка не похожа на zapret.
   static ZapretInstall? open(String path) {
     final dir = Directory(path);
-    if (!looksLikeZapret(dir)) return null;
-    return ZapretInstall._(dir, readVersion(dir), findStrategies(dir));
+    for (final name in engineNames) {
+      final exe = File(p.join(path, 'bin', name));
+      if (!exe.existsSync()) continue;
+      final strategies = findStrategies(dir);
+      if (strategies.isEmpty) return null;
+      return ZapretInstall._(dir, readVersion(dir), strategies, exe);
+    }
+    return null;
   }
 
   static String? readVersion(Directory dir) {
@@ -158,8 +222,9 @@ class ZapretInstall {
 
   /// Переменные, которые .bat получают от service.bat.
   Map<String, String> variables(GameFilter filter) => {
-    'BIN': '$binDir\\',
-    'LISTS': '$listsDir\\',
+    'BIN': usesZapret2 ? r'.\' : '$binDir\\',
+    'LUA': r'..\lua\',
+    'LISTS': usesZapret2 ? r'..\lists\' : '$listsDir\\',
     'GameFilter': filter.mode == GameFilterMode.udp
         ? filter.udpValue
         : filter.tcpValue,
@@ -168,8 +233,35 @@ class ZapretInstall {
   };
 
   /// Готовые аргументы winws.exe для стратегии.
-  Future<List<String>> argsFor(Strategy strategy, GameFilter filter) async =>
-      resolveArgs(await strategy.readTemplate(), variables(filter));
+  Future<List<String>> argsFor(Strategy strategy, GameFilter filter) async {
+    final template = await strategy.readTemplate(
+      executable: p.basename(winws.path),
+    );
+    final mode = usesZapret2 ? readYoutubeWsMode() : YoutubeWsMode.disabled;
+    return resolveArgs([
+      for (final token in template)
+        ...switch (token.toLowerCase()) {
+          '%youtubewsoptions%' => mode.options,
+          '%youtubewsprofile%' => mode.profile,
+          _ => [token],
+        },
+    ], variables(filter));
+  }
+
+  Future<void> validateStrategy(Strategy strategy) async {
+    final args = await argsFor(strategy, readGameFilter());
+    for (final arg in args.where((a) => a.startsWith('--lua-init=@'))) {
+      final path = arg
+          .substring('--lua-init=@'.length)
+          .replaceAll(r'\', p.separator);
+      final file = File(p.normalize(p.join(binDir, path)));
+      if (!file.existsSync() && !File('${file.path}.gz').existsSync()) {
+        throw FormatException(
+          'В стратегии ${strategy.title} отсутствует Lua-файл ${p.basename(file.path)}',
+        );
+      }
+    }
+  }
 
   // ── Игровой фильтр ──
 
@@ -258,6 +350,7 @@ class ZapretInstall {
     'lists/list-exclude-user.txt',
     'lists/ipset-exclude-user.txt',
     'utils/game_filter.enabled',
+    'utils/youtube_ws.enabled',
     'utils/check_updates.enabled',
   ];
 }

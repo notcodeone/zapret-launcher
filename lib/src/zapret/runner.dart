@@ -71,9 +71,12 @@ class ZapretRunner {
   /// Когда лаунчер последний раз запустил winws.exe — после этого он перечитал списки.
   DateTime? lastStart;
 
+  List<win.ProcessEntry> _engineProcesses() =>
+      win.findProcessesByName(ZapretInstall.engineNames);
+
   RuntimeStatus status() {
     final procs = [
-      for (final e in win.findProcesses('winws.exe'))
+      for (final e in _engineProcesses())
         WinwsProcess(e.pid, win.processImagePath(e.pid)),
     ];
     final svc = win.queryService(serviceName);
@@ -94,8 +97,8 @@ class ZapretRunner {
     GameFilter filter,
   ) async {
     final args = await _prepare(install, strategy, filter);
-    if (win.findProcesses('winws.exe').isNotEmpty) {
-      throw const ZapretException('winws.exe уже запущен');
+    if (_engineProcesses().isNotEmpty) {
+      throw const ZapretException('Zapret уже запущен');
     }
     try {
       await Process.start(
@@ -105,10 +108,7 @@ class ZapretRunner {
         mode: ProcessStartMode.detached,
       );
     } on ProcessException catch (e) {
-      throw ZapretException(
-        'Не удалось запустить winws.exe',
-        detail: e.message,
-      );
+      throw ZapretException('Не удалось запустить zapret', detail: e.message);
     }
     await _expectRunning();
     lastStart = DateTime.now();
@@ -128,7 +128,10 @@ class ZapretRunner {
       win.createService(
         name: serviceName,
         displayName: 'zapret',
-        binaryPath: buildCommandLine(install.winws.path, args),
+        binaryPath: buildCommandLine(install.winws.path, [
+          if (install.usesZapret2) '--chdir',
+          ...args,
+        ]),
         description: 'Zapret DPI bypass software',
         // Сторож без лаунчера: упавший winws.exe Windows запустит сама.
         restartOnFailure: true,
@@ -165,23 +168,22 @@ class ZapretRunner {
       }
       await _waitServiceStopped(serviceName);
     }
-    for (final e in win.findProcesses('winws.exe')) {
+    for (final e in _engineProcesses()) {
       try {
         win.terminateProcess(e.pid);
       } on win.Win32Exception catch (err) {
         throw ZapretException(
-          'Не удалось остановить winws.exe',
+          'Не удалось остановить zapret',
           detail: 'код ${err.code}',
         );
       }
     }
     final deadline = DateTime.now().add(const Duration(seconds: 5));
-    while (win.findProcesses('winws.exe').isNotEmpty &&
-        DateTime.now().isBefore(deadline)) {
+    while (_engineProcesses().isNotEmpty && DateTime.now().isBefore(deadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 150));
     }
-    if (win.findProcesses('winws.exe').isNotEmpty) {
-      throw const ZapretException('winws.exe не закрылся');
+    if (_engineProcesses().isNotEmpty) {
+      throw const ZapretException('Zapret не закрылся');
     }
   }
 
@@ -225,7 +227,7 @@ class ZapretRunner {
 
   /// Выгружает драйвер WinDivert, если winws.exe не запущен.
   Future<void> unloadDriver() async {
-    if (win.findProcesses('winws.exe').isNotEmpty) return;
+    if (_engineProcesses().isNotEmpty) return;
     for (final name in const ['WinDivert', 'WinDivert14']) {
       final svc = win.queryService(name);
       if (svc == null) continue;
@@ -244,8 +246,8 @@ class ZapretRunner {
   /// Подготовка перед запуском: файл winws.exe на месте, списки есть, TCP timestamps включены.
   void prepare(ZapretInstall install) {
     if (!install.winws.existsSync()) {
-      throw const ZapretException(
-        'Нет файла bin\\winws.exe',
+      throw ZapretException(
+        'Нет файла ${install.winws.path}',
         detail: 'Его мог удалить антивирус. Переустановите zapret',
       );
     }
@@ -277,10 +279,10 @@ class ZapretRunner {
     final deadline = DateTime.now().add(const Duration(seconds: 2));
     while (DateTime.now().isBefore(deadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
-      if (win.findProcesses('winws.exe').isNotEmpty) {
+      if (_engineProcesses().isNotEmpty) {
         // Даём драйверу WinDivert подняться и winws.exe — прочитать списки.
         await Future<void>.delayed(const Duration(milliseconds: 700));
-        return win.findProcesses('winws.exe').isNotEmpty;
+        return _engineProcesses().isNotEmpty;
       }
     }
     return false;
@@ -288,7 +290,7 @@ class ZapretRunner {
 
   /// Завершает все процессы winws.exe, не трогая службу. Ошибки не бросает.
   Future<void> killProcesses() async {
-    for (final e in win.findProcesses('winws.exe')) {
+    for (final e in _engineProcesses()) {
       try {
         win.terminateProcess(e.pid);
       } on win.Win32Exception {
@@ -296,8 +298,7 @@ class ZapretRunner {
       }
     }
     final deadline = DateTime.now().add(const Duration(seconds: 3));
-    while (win.findProcesses('winws.exe').isNotEmpty &&
-        DateTime.now().isBefore(deadline)) {
+    while (_engineProcesses().isNotEmpty && DateTime.now().isBefore(deadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
   }
@@ -336,14 +337,14 @@ class ZapretRunner {
     var seen = false;
     while (DateTime.now().isBefore(deadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 250));
-      final alive = win.findProcesses('winws.exe').isNotEmpty;
+      final alive = _engineProcesses().isNotEmpty;
       if (alive) seen = true;
       if (seen && !alive) break;
     }
     await Future<void>.delayed(const Duration(milliseconds: 300));
-    if (win.findProcesses('winws.exe').isEmpty) {
+    if (_engineProcesses().isEmpty) {
       throw const ZapretException(
-        'winws.exe закрылся сразу после запуска',
+        'Zapret закрылся сразу после запуска',
         detail: 'Возможно, его блокирует антивирус или драйвер WinDivert занят другой программой',
       );
     }
